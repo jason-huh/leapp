@@ -320,6 +320,82 @@ fn tensorrt_engine_cache_is_kept_until_the_model_changes() {
     assert!(!engine.exists());
 }
 
+fn tensorrt_cache_engine(fixture: &Fixture) -> std::path::PathBuf {
+    fixture
+        .directory
+        .path()
+        .join("leapp-cache/a_policy/tensorrt/cached.engine")
+}
+
+fn configure_tensorrt_cache(bundle: &Bundle) {
+    let cuda = ExecutionDevice::Cuda { device_id: 0 };
+    let mut pipeline = convert_bundle(bundle, cuda).unwrap();
+    configure_tensorrt(
+        &mut pipeline,
+        bundle,
+        &crate::SessionOptions {
+            device: cuda,
+            options: [("ort.execution_provider".into(), "tensorrt".into())].into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+}
+
+#[test]
+fn tensorrt_engine_cache_clears_when_nested_external_weights_change() {
+    let fixture = Fixture::new();
+    let weights = fixture.directory.path().join("weights");
+    fs::create_dir(&weights).unwrap();
+    let weight_file = weights.join("w.bin");
+    fs::write(&weight_file, b"old-weights").unwrap();
+    let bundle = fixture.open();
+    configure_tensorrt_cache(&bundle);
+    let engine = tensorrt_cache_engine(&fixture);
+    fs::write(&engine, b"engine").unwrap();
+    configure_tensorrt_cache(&bundle);
+    assert!(engine.exists());
+    fs::write(&weight_file, b"new-weights").unwrap();
+    configure_tensorrt_cache(&bundle);
+    assert!(
+        !engine.exists(),
+        "nested external weights must clear cached engines"
+    );
+}
+
+#[test]
+fn tensorrt_engine_cache_clears_when_weights_keep_size_and_mtime() {
+    let fixture = Fixture::new();
+    let weights = fixture.directory.path().join("weights");
+    fs::create_dir(&weights).unwrap();
+    let weight_file = weights.join("w.bin");
+    fs::write(&weight_file, b"old!").unwrap();
+    let bundle = fixture.open();
+    configure_tensorrt_cache(&bundle);
+    let engine = tensorrt_cache_engine(&fixture);
+    fs::write(&engine, b"engine").unwrap();
+    configure_tensorrt_cache(&bundle);
+    assert!(engine.exists());
+
+    let modified = fs::metadata(&weight_file).unwrap().modified().unwrap();
+    fs::write(&weight_file, b"new!").unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&weight_file)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+    let metadata = fs::metadata(&weight_file).unwrap();
+    assert_eq!(metadata.len(), 4);
+    assert_eq!(metadata.modified().unwrap(), modified);
+
+    configure_tensorrt_cache(&bundle);
+    assert!(
+        !engine.exists(),
+        "rewritten weights must clear cached engines even when size and mtime stay the same"
+    );
+}
+
 #[test]
 fn session_options_are_defaults_for_node_options() {
     let cuda = ExecutionDevice::Cuda { device_id: 0 };

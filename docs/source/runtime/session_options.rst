@@ -249,8 +249,9 @@ engines in a ``leapp-cache`` folder beside the bundle YAML:
 Deleting ``leapp-cache`` or a node's folder is always safe; the next session
 rebuilds the engines. Delete it after changing TensorRT options, upgrading
 TensorRT or ONNX Runtime, or a failed engine build. Re-exporting a bundle needs
-no cleanup: the runtime clears a node's engines when its model files change.
-Leave ``leapp-cache`` out of copies and version control.
+no cleanup: the runtime clears a node's engines when its model files change,
+including nested external weights such as ``weights/w.bin``. Leave
+``leapp-cache`` out of copies and version control.
 
 If the folder can't be created, for example in a read-only bundle, the session
 doesn't open. ``ort.tensorrt.trt_engine_cache_path`` selects another folder,

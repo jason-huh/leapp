@@ -161,8 +161,9 @@ Deleting this folder, or any folder inside it, is safe: the next session
 rebuilds what it needs.
 
 <node>/tensorrt/  TensorRT engines for one ONNX node. MODEL.txt names the
-                  model they were built from; when that model changes, the
-                  runtime clears the folder before building new engines.
+                  model they were built from, including nested external
+                  weights; when those files change, the runtime clears the
+                  folder before building new engines.
 ";
 
 /// Fills the TensorRT engine cache defaults that a node's `ort.tensorrt.*`
@@ -239,38 +240,62 @@ fn prepare_engine_cache(
     )
 }
 
-/// Identifies a model's artifact for its engine folder. The key covers the
-/// name, size and modification time of the model and of every file beside it,
-/// where ONNX keeps external weights, so rewriting any of them changes it.
+/// Identifies a model's artifact for its engine folder. ONNX Runtime names
+/// cached engines after the model file and tensor names, not its weights, so
+/// the key hashes the contents of the model and of every file under its
+/// directory. That includes nested external data such as `weights/w.bin`, and
+/// it changes when a rewrite keeps the same size and modification time.
+/// `leapp-cache` is skipped so engines written after the first session do not
+/// invalidate themselves. Hashing is linear in the artifact bytes and runs
+/// only when a TensorRT session prepares the default cache.
 fn artifact_key(model: &std::path::Path) -> std::io::Result<String> {
     use sha2::{Digest, Sha256};
+    let root = model.parent().unwrap_or(std::path::Path::new("/"));
     let mut files = Vec::new();
-    for entry in std::fs::read_dir(model.parent().unwrap_or(std::path::Path::new("/")))? {
-        let entry = entry?;
-        // Follow links; skip folders, such as the cache, and dangling links.
-        let Ok(metadata) = std::fs::metadata(entry.path()) else {
-            continue;
-        };
-        if metadata.is_file() {
-            let modified = metadata
-                .modified()?
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos();
-            files.push((entry.file_name(), metadata.len(), modified));
-        }
-    }
+    collect_artifact_files(root, root, &mut files)?;
     files.sort();
     let mut hash = Sha256::new();
     hash.update(model.file_name().unwrap_or_default().as_encoded_bytes());
-    for (name, size, modified) in files {
+    for (relative, path) in files {
         hash.update([0]);
-        hash.update(name.as_encoded_bytes());
+        hash.update(relative.as_os_str().as_encoded_bytes());
         hash.update([0]);
-        hash.update(size.to_le_bytes());
-        hash.update(modified.to_le_bytes());
+        let mut file = std::fs::File::open(path)?;
+        std::io::copy(&mut file, &mut hash)?;
     }
     Ok(format!("{:x}", hash.finalize())[..16].to_owned())
+}
+
+/// Collects files under `directory` for [`artifact_key`]. Directory links are
+/// not followed, matching the previous sibling-only walk that skipped folders.
+fn collect_artifact_files(
+    root: &std::path::Path,
+    directory: &std::path::Path,
+    files: &mut Vec<(std::path::PathBuf, std::path::PathBuf)>,
+) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(directory)? {
+        let entry = entry?;
+        if entry.file_name() == "leapp-cache" {
+            continue;
+        }
+        let path = entry.path();
+        if entry.file_type()?.is_dir() {
+            collect_artifact_files(root, &path, files)?;
+            continue;
+        }
+        // Follow file links; skip dangling links and non-files.
+        let Ok(metadata) = std::fs::metadata(&path) else {
+            continue;
+        };
+        if metadata.is_file() {
+            let relative = path
+                .strip_prefix(root)
+                .unwrap_or(path.as_path())
+                .to_path_buf();
+            files.push((relative, path));
+        }
+    }
+    Ok(())
 }
 
 /// Checks `SessionOptions::options`, `node_options` and `cuda_graph_replay`
