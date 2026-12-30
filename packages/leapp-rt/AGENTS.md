@@ -239,7 +239,8 @@ ONNX nodes on CUDA default to the CUDA provider. With `ort.execution_provider: t
 `<bundle dir>/leapp-cache/<node>/tensorrt` and clears them
 when the `MODEL.txt` key for the model's files changes, because ONNX Runtime
 names engines without hashing weights. The key hashes file contents under the
-model directory, including nested external weights, and skips `leapp-cache`.
+model directory, including nested external weights and directory symlinks, and
+skips only the bundle `leapp-cache` folder.
 Native backends get the node's folder as
 `LoadContext::cache_directory`. Tests that don't exercise TensorRT set
 `ort.execution_provider: cuda` in `SessionOptions::options` (in Rust through

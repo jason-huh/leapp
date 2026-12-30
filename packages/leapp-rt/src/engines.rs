@@ -190,7 +190,7 @@ fn tensorrt_cache_defaults(
             folder.display()
         )
     })?;
-    let key = artifact_key(model)
+    let key = artifact_key(model, node_cache.parent().unwrap_or(node_cache))
         .with_context(|| format!("TensorRT engine cache key for {}", model.display()))?;
     prepare_engine_cache(&folder, model, &key).with_context(|| {
         format!(
@@ -245,48 +245,96 @@ fn prepare_engine_cache(
 /// the key hashes the contents of the model and of every file under its
 /// directory. That includes nested external data such as `weights/w.bin`, and
 /// it changes when a rewrite keeps the same size and modification time.
-/// `leapp-cache` is skipped so engines written after the first session do not
-/// invalidate themselves. Hashing is linear in the artifact bytes and runs
-/// only when a TensorRT session prepares the default cache.
-fn artifact_key(model: &std::path::Path) -> std::io::Result<String> {
+/// The bundle `leapp-cache` folder is skipped so engines written after the
+/// first session do not invalidate themselves. Path and content lengths are
+/// hashed so distinct layouts cannot share a digest. Hashing is linear in the
+/// artifact bytes and runs only when a TensorRT session prepares the default
+/// cache.
+fn artifact_key(
+    model: &std::path::Path,
+    cache_directory: &std::path::Path,
+) -> std::io::Result<String> {
     use sha2::{Digest, Sha256};
     let root = model.parent().unwrap_or(std::path::Path::new("/"));
     let mut files = Vec::new();
-    collect_artifact_files(root, root, &mut files)?;
+    let mut stack = Vec::new();
+    let mut visited = std::collections::HashSet::new();
+    collect_artifact_files(
+        root,
+        root,
+        cache_directory,
+        &mut files,
+        &mut stack,
+        &mut visited,
+    )?;
     files.sort();
     let mut hash = Sha256::new();
-    hash.update(model.file_name().unwrap_or_default().as_encoded_bytes());
+    hash_len_prefixed(
+        &mut hash,
+        model.file_name().unwrap_or_default().as_encoded_bytes(),
+    );
     for (relative, path) in files {
-        hash.update([0]);
-        hash.update(relative.as_os_str().as_encoded_bytes());
-        hash.update([0]);
-        let mut file = std::fs::File::open(path)?;
-        std::io::copy(&mut file, &mut hash)?;
+        hash_len_prefixed(&mut hash, relative.as_os_str().as_encoded_bytes());
+        let mut file = std::fs::File::open(&path)?;
+        let len = file.metadata()?.len();
+        hash.update(len.to_le_bytes());
+        let copied = std::io::copy(&mut file, &mut hash)?;
+        if copied != len {
+            return Err(std::io::Error::other(format!(
+                "{} changed while hashing the TensorRT engine cache key",
+                path.display()
+            )));
+        }
     }
     Ok(format!("{:x}", hash.finalize())[..16].to_owned())
 }
 
+fn hash_len_prefixed(hash: &mut sha2::Sha256, bytes: &[u8]) {
+    use sha2::Digest;
+    hash.update((bytes.len() as u64).to_le_bytes());
+    hash.update(bytes);
+}
+
 /// Collects files under `directory` for [`artifact_key`]. Directory links are
-/// not followed, matching the previous sibling-only walk that skipped folders.
+/// followed so external-weight folders reached through a symlink still change
+/// the key. Directory entries are walked in name order. Cycles and repeated
+/// directory visits are skipped. A dangling link is ignored; any other
+/// unresolved link is an error. Only the bundle `leapp-cache` folder is omitted.
 fn collect_artifact_files(
     root: &std::path::Path,
     directory: &std::path::Path,
+    cache_directory: &std::path::Path,
     files: &mut Vec<(std::path::PathBuf, std::path::PathBuf)>,
+    stack: &mut Vec<(u64, u64)>,
+    visited: &mut std::collections::HashSet<(u64, u64)>,
 ) -> std::io::Result<()> {
-    for entry in std::fs::read_dir(directory)? {
-        let entry = entry?;
-        if entry.file_name() == "leapp-cache" {
-            continue;
-        }
+    let identity = directory_identity(directory)?;
+    if stack.contains(&identity) || !visited.insert(identity) {
+        return Ok(());
+    }
+    stack.push(identity);
+    let mut entries = std::fs::read_dir(directory)?.collect::<Result<Vec<_>, _>>()?;
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
         let path = entry.path();
-        if entry.file_type()?.is_dir() {
-            collect_artifact_files(root, &path, files)?;
+        if path == cache_directory {
             continue;
         }
-        // Follow file links; skip dangling links and non-files.
-        let Ok(metadata) = std::fs::metadata(&path) else {
-            continue;
+        let file_type = entry.file_type()?;
+        let metadata = if file_type.is_symlink() {
+            match std::fs::metadata(&path) {
+                Ok(metadata) => metadata,
+                // A dangling link has no target bytes to hash.
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            }
+        } else {
+            std::fs::metadata(&path)?
         };
+        if metadata.is_dir() {
+            collect_artifact_files(root, &path, cache_directory, files, stack, visited)?;
+            continue;
+        }
         if metadata.is_file() {
             let relative = path
                 .strip_prefix(root)
@@ -295,7 +343,14 @@ fn collect_artifact_files(
             files.push((relative, path));
         }
     }
+    stack.pop();
     Ok(())
+}
+
+fn directory_identity(directory: &std::path::Path) -> std::io::Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = std::fs::metadata(directory)?;
+    Ok((metadata.dev(), metadata.ino()))
 }
 
 /// Checks `SessionOptions::options`, `node_options` and `cuda_graph_replay`

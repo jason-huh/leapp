@@ -396,6 +396,82 @@ fn tensorrt_engine_cache_clears_when_weights_keep_size_and_mtime() {
     );
 }
 
+fn seed_cached_engine(fixture: &Fixture, bundle: &Bundle) -> std::path::PathBuf {
+    configure_tensorrt_cache(bundle);
+    let engine = tensorrt_cache_engine(fixture);
+    fs::write(&engine, b"engine").unwrap();
+    configure_tensorrt_cache(bundle);
+    assert!(engine.exists());
+    engine
+}
+
+#[test]
+fn tensorrt_engine_cache_clears_when_file_boundaries_would_collide() {
+    let fixture = Fixture::new();
+    fs::write(fixture.directory.path().join("a"), b"X").unwrap();
+    fs::write(fixture.directory.path().join("b"), b"Y").unwrap();
+    let bundle = fixture.open();
+    let engine = seed_cached_engine(&fixture, &bundle);
+    fs::write(fixture.directory.path().join("a"), b"X\0b\0Y").unwrap();
+    fs::remove_file(fixture.directory.path().join("b")).unwrap();
+    configure_tensorrt_cache(&bundle);
+    assert!(
+        !engine.exists(),
+        "distinct file layouts must not share a TensorRT cache key"
+    );
+}
+
+#[test]
+fn tensorrt_engine_cache_clears_when_nested_leapp_cache_weights_change() {
+    let fixture = Fixture::new();
+    let weights = fixture.directory.path().join("weights").join("leapp-cache");
+    fs::create_dir_all(&weights).unwrap();
+    let weight_file = weights.join("w.bin");
+    fs::write(&weight_file, b"old-weights").unwrap();
+    let bundle = fixture.open();
+    let engine = seed_cached_engine(&fixture, &bundle);
+    fs::write(&weight_file, b"new-weights").unwrap();
+    configure_tensorrt_cache(&bundle);
+    assert!(
+        !engine.exists(),
+        "weights under a nested folder named leapp-cache must clear cached engines"
+    );
+}
+
+#[test]
+fn tensorrt_engine_cache_clears_when_symlinked_weight_directory_changes() {
+    let fixture = Fixture::new();
+    let outside = tempfile::tempdir().unwrap();
+    fs::write(outside.path().join("w.bin"), b"old-weights").unwrap();
+    std::os::unix::fs::symlink(outside.path(), fixture.directory.path().join("weights")).unwrap();
+    let bundle = fixture.open();
+    let engine = seed_cached_engine(&fixture, &bundle);
+    fs::write(outside.path().join("w.bin"), b"new-weights").unwrap();
+    configure_tensorrt_cache(&bundle);
+    assert!(
+        !engine.exists(),
+        "weights reached through a directory symlink must clear cached engines"
+    );
+}
+
+#[test]
+fn tensorrt_engine_cache_survives_a_weight_directory_symlink_loop() {
+    let fixture = Fixture::new();
+    let weights = fixture.directory.path().join("weights");
+    fs::create_dir(&weights).unwrap();
+    let weight_file = weights.join("w.bin");
+    fs::write(&weight_file, b"old-weights").unwrap();
+    std::os::unix::fs::symlink(&weights, weights.join("loop")).unwrap();
+    let bundle = fixture.open();
+    let engine = seed_cached_engine(&fixture, &bundle);
+    fs::write(&weight_file, b"new-weights").unwrap();
+    configure_tensorrt_cache(&bundle);
+    assert!(
+        !engine.exists(),
+        "a directory symlink loop must not hide nested weight changes"
+    );
+}
+
 #[test]
 fn session_options_are_defaults_for_node_options() {
     let cuda = ExecutionDevice::Cuda { device_id: 0 };
